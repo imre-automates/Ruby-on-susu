@@ -28,7 +28,12 @@ export default defineConfig({
     { name: 'chromium', use: { ...devices['iPhone 13'], browserName: 'chromium' } },
   ],
   webServer: {
-    command: 'npm run build && npm run preview -- --port 4173',
+    // --host 127.0.0.1 matters in CI: `vite preview` with no --host binds to
+    // whatever "localhost" resolves to first, which on some GitHub Actions
+    // runners is IPv6-only (::1) — Playwright's readiness probe to
+    // 127.0.0.1 then never connects and the whole run times out waiting on
+    // webServer, even though the server actually started fine.
+    command: 'npm run build && npm run preview -- --port 4173 --host 127.0.0.1',
     url: 'http://127.0.0.1:4173',
     reuseExistingServer: !process.env.CI,
     timeout: 120_000,
