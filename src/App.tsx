@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useState } from 'react';
-import type { Session } from '@supabase/supabase-js';
+import { useEffect, useState } from 'react';
 import Dashboard from './components/Dashboard';
 import NotConfigured from './components/NotConfigured';
 import QuickAdd from './components/QuickAdd';
 import Settings from './components/Settings';
+import SyncBar from './components/SyncBar';
 import Timeline from './components/Timeline';
-import { isConfigured, supabase } from './lib/supabase';
+import { useCachedQuery } from './lib/cache';
+import { wireOutboxSync } from './lib/outbox';
+import { hasStoredLogin, isConfigured, supabase } from './lib/supabase';
 import type { Child } from './lib/types';
 
 type Tab = 'log' | 'timeline' | 'dashboard' | 'settings';
@@ -18,21 +20,28 @@ export default function App() {
   return <Authed />;
 }
 
+// Offline-first: a stored login renders the app immediately — waiting on
+// supabase.auth.getSession() instead would, offline with an expired token,
+// spend ~a minute retrying a token refresh before falling back to the
+// sign-in screen, making the whole app unusable offline. Only an explicit
+// SIGNED_OUT event (or never having a stored login) shows the sign-in
+// screen; everything else just re-checks what's in storage.
 function Authed() {
-  const [session, setSession] = useState<Session | null>(null);
-  const [ready, setReady] = useState(false);
+  const [signedIn, setSignedIn] = useState(hasStoredLogin());
 
   useEffect(() => {
-    supabase!.auth.getSession().then(({ data }) => {
-      setSession(data.session);
-      setReady(true);
+    const { data: sub } = supabase!.auth.onAuthStateChange((event) => {
+      setSignedIn(event === 'SIGNED_OUT' ? false : hasStoredLogin());
     });
-    const { data: sub } = supabase!.auth.onAuthStateChange((_e, s) => setSession(s));
     return () => sub.subscription.unsubscribe();
   }, []);
 
-  if (!ready) return <Splash text="Loading…" />;
-  if (!session) return <AuthScreen />;
+  // One flush loop for the whole app's lifetime: on start, on regaining
+  // connectivity, on the tab becoming visible again, and every 30s while
+  // anything's pending (the iOS-PWA-can't-background-sync fallback).
+  useEffect(() => wireOutboxSync(), []);
+
+  if (!signedIn) return <AuthScreen />;
   return <Main onSignOut={() => supabase!.auth.signOut()} />;
 }
 
@@ -89,9 +98,6 @@ function AuthScreen() {
 }
 
 function Main({ onSignOut }: { onSignOut: () => void }) {
-  const [child, setChild] = useState<Child | null>(null);
-  const [dupCount, setDupCount] = useState(0);
-  const [noChild, setNoChild] = useState(false);
   const [setup, setSetup] = useState({ name: '', dob: '', kg: '' });
   const [tab, setTab] = useState<Tab>('log');
   const [err, setErr] = useState('');
@@ -99,23 +105,24 @@ function Main({ onSignOut }: { onSignOut: () => void }) {
   // Never auto-create: an account that simply hasn't been invited yet must not
   // silently spawn a duplicate baby record. Fetch ALL visible children so we
   // can DETECT duplicates — with two records, logging and viewing can land on
-  // different ones and data appears to vanish.
-  const bootstrap = useCallback(async () => {
-    setErr(''); setNoChild(false);
-    const { data, error } = await supabase!
-      .from('children').select('*').order('created_at');
-    if (error) return setErr(error.message);
-    if (data.length) {
-      setChild(data[0] as Child); // deterministic: always the oldest
-      setDupCount(data.length);
-    } else {
-      setNoChild(true);
-    }
-  }, []);
-
-  useEffect(() => {
-    void bootstrap();
-  }, [bootstrap]);
+  // different ones and data appears to vanish. Cache-first so reopening the
+  // app offline (after having opened it online at least once) goes straight
+  // to the Log tab instead of hanging here.
+  const { data: children, loading, reload } = useCachedQuery<Child[]>(
+    'children',
+    async () => {
+      const { data, error } = await supabase!.from('children').select('*').order('created_at');
+      if (error) throw error;
+      return data as Child[];
+    },
+    [],
+  );
+  const child = children?.[0] ?? null; // deterministic: always the oldest
+  const dupCount = children?.length ?? 0;
+  // Only once we've actually resolved an empty list (not just "no cache
+  // yet") do we show the "create/wait for invite" screen — offline with no
+  // cache ever should look like loading, not like an unlinked account.
+  const noChild = !loading && children !== null && children.length === 0;
 
   async function createChild() {
     const kg = Number(setup.kg.replace(',', '.'));
@@ -130,7 +137,7 @@ function Main({ onSignOut }: { onSignOut: () => void }) {
       birth_weight_g: kg >= 0.5 && kg <= 10 ? Math.round(kg * 1000) : null,
     });
     if (error) setErr(error.message);
-    else await bootstrap();
+    else reload();
   }
 
   async function invite() {
@@ -143,6 +150,7 @@ function Main({ onSignOut }: { onSignOut: () => void }) {
     alert(error ? `Failed: ${error.message}` : `${email} can now log for ${child.name}.`);
   }
 
+  if (loading) return <Splash text="Setting things up…" />;
   if (err) return <Splash text={`Error: ${err}`} />;
   if (noChild) {
     return (
@@ -156,7 +164,7 @@ function Main({ onSignOut }: { onSignOut: () => void }) {
           record here — ask them to tap <i>invite parent</i> with your email,
           then tap Reload.
         </p>
-        <button onClick={() => void bootstrap()}
+        <button onClick={() => reload()}
           className="mt-3 w-full rounded-xl border border-slate-300 p-3 font-semibold">
           🔄 Reload (after being invited)
         </button>
@@ -199,6 +207,7 @@ function Main({ onSignOut }: { onSignOut: () => void }) {
           <button className="underline" onClick={onSignOut}>sign out</button>
         </div>
       </header>
+      <SyncBar childId={child.id} />
 
       {dupCount > 1 && (
         <div className="mx-4 mb-2 rounded-lg bg-amber-50 p-2 text-xs text-amber-800">

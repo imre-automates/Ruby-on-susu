@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
+import { useCachedQuery } from '../lib/cache';
 import { fmtDuration } from '../lib/format';
 import { supabase } from '../lib/supabase';
+import {
+  enqueueInsert, enqueueUpdate, enqueueUpsert, flush, pendingFor, pendingRows,
+} from '../lib/outbox';
 import {
   useBabySettings, PARACETAMOL_MIN_GAP_H, type BabySettings, type LogItemKey,
 } from '../lib/settings';
@@ -12,9 +16,15 @@ export default function QuickAdd({ childId }: { childId: string }) {
   const [toast, setToast] = useState('');
   const { settings, loading } = useBabySettings(childId);
 
-  async function insert(table: string, row: Record<string, unknown>, label: string) {
-    const { error } = await supabase!.from(table).insert({ child_id: childId, ...row });
-    setToast(error ? `⚠ ${error.message}` : `✓ ${label}`);
+  // Local-first: every log entry gets its own id right here, goes to the
+  // outbox immediately, and is confirmed only once the server has it — so
+  // nothing is lost offline, and a flaky connection can never duplicate it.
+  function insert(table: string, row: Record<string, unknown>, label: string) {
+    const id = crypto.randomUUID();
+    enqueueInsert(table, childId, { id, child_id: childId, ...row });
+    const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    setToast(`✓ ${label}${offline ? ' · saved on this phone, syncs when online' : ''}`);
+    void flush();
     setTimeout(() => setToast(''), 2500);
   }
 
@@ -201,31 +211,46 @@ function LeftoverModal({ childId, onClose }: { childId: string; onClose: () => v
   const [feed, setFeed] = useState<{ id: string; volume_ml: number | null; ts: string } | null>(null);
   const [leftover, setLeftover] = useState('');
   const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     void (async () => {
-      const { data } = await supabase!.from('feeds').select('id, volume_ml, ts')
-        .eq('child_id', childId).eq('delivery', 'bottle')
-        .order('ts', { ascending: false }).limit(1).maybeSingle();
-      setFeed(data);
+      // The most recent bottle might itself be sitting in the outbox,
+      // not-yet-synced (logged on this phone moments ago, offline) — so the
+      // candidate is whichever of "latest from the server" and "latest
+      // still-pending" is newer, not just whatever the server has.
+      let fromServer: { id: string; volume_ml: number | null; ts: string } | null = null;
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        const { data } = await supabase!.from('feeds').select('id, volume_ml, ts')
+          .eq('child_id', childId).eq('delivery', 'bottle')
+          .order('ts', { ascending: false }).limit(1).maybeSingle();
+        fromServer = data;
+      }
+      const pendingBottle = pendingFor('feeds', childId)
+        .filter((e) => e.kind === 'insert' && e.row.delivery === 'bottle')
+        .map((e) => ({
+          id: e.row.id as string,
+          volume_ml: e.row.volume_ml as number | null,
+          ts: e.row.ts as string,
+        }))
+        .sort((a, b) => b.ts.localeCompare(a.ts))[0] ?? null;
+      const candidates = [fromServer, pendingBottle].filter((f): f is NonNullable<typeof f> => f !== null);
+      candidates.sort((a, b) => b.ts.localeCompare(a.ts));
+      setFeed(candidates[0] ?? null);
       setLoading(false);
     })();
   }, [childId]);
 
-  async function submit() {
+  function submit() {
     if (!feed) return;
     const made = feed.volume_ml ?? 0;
     const n = Number(leftover);
     if (!Number.isFinite(n) || n < 0) return setErr('Enter a number of mL left (0 or more).');
     if (n > made) return setErr(`Can't be more than the ${made} mL made.`);
-    setBusy(true);
     const consumed = Math.round(made - n);
-    const { error } = await supabase!.from('feeds')
-      .update({ volume_ml: consumed, note: `${made} mL made, ${leftover} mL left` })
-      .eq('id', feed.id);
-    setBusy(false);
-    if (error) return setErr(error.message);
+    enqueueUpdate('feeds', childId, feed.id, {
+      volume_ml: consumed, note: `${made} mL made, ${leftover} mL left`,
+    });
+    void flush();
     onClose();
   }
 
@@ -256,7 +281,7 @@ function LeftoverModal({ childId, onClose }: { childId: string; onClose: () => v
             className="flex-1 rounded-xl border border-slate-200 py-2.5 text-sm font-semibold text-slate-500">
             Cancel
           </button>
-          <button onClick={() => void submit()} disabled={!feed || busy}
+          <button onClick={submit} disabled={!feed}
             className="flex-1 rounded-xl bg-direct py-2.5 text-sm font-semibold text-white disabled:opacity-50">
             Submit
           </button>
@@ -271,8 +296,6 @@ function LeftoverModal({ childId, onClose }: { childId: string; onClose: () => v
  * last one) plus which feed-of-the-day it'll be, counting within the
  * settings.day_start/end_hour window only. */
 function NextFeed({ childId, settings }: ItemProps) {
-  const [lastFeedTs, setLastFeedTs] = useState<string | null>();
-  const [todayCount, setTodayCount] = useState(0);
   const [, setTick] = useState(0);
   const { day_start_hour: dayStart, day_end_hour: dayEnd,
     feed_min_interval_h: minH, feed_max_interval_h: maxH } = settings;
@@ -282,31 +305,32 @@ function NextFeed({ childId, settings }: ItemProps) {
     [dayStart, dayEnd],
   );
 
-  const load = useCallback(async () => {
-    const now = new Date();
-    const start = new Date(now); start.setHours(dayStart, 0, 0, 0);
-    const end = new Date(now); end.setHours(dayEnd, 0, 0, 0);
-    const [last, today] = await Promise.all([
-      supabase!.from('feeds').select('ts').eq('child_id', childId)
-        .order('ts', { ascending: false }).limit(1),
-      supabase!.from('feeds').select('id', { count: 'exact', head: true })
-        .eq('child_id', childId).gte('ts', start.toISOString()).lte('ts', end.toISOString()),
-    ]);
-    setLastFeedTs(last.data?.[0]?.ts ?? null);
-    setTodayCount(today.count ?? 0);
-  }, [childId, dayStart, dayEnd]);
-
-  useEffect(() => { void load(); }, [load]);
+  const { data, reload, loading } = useCachedQuery(
+    `next_feed:${childId}:${dayStart}:${dayEnd}`,
+    async () => {
+      const now = new Date();
+      const start = new Date(now); start.setHours(dayStart, 0, 0, 0);
+      const end = new Date(now); end.setHours(dayEnd, 0, 0, 0);
+      const [last, today] = await Promise.all([
+        supabase!.from('feeds').select('ts').eq('child_id', childId)
+          .order('ts', { ascending: false }).limit(1),
+        supabase!.from('feeds').select('id', { count: 'exact', head: true })
+          .eq('child_id', childId).gte('ts', start.toISOString()).lte('ts', end.toISOString()),
+      ]);
+      return { lastFeedTs: last.data?.[0]?.ts ?? null, todayCount: today.count ?? 0 };
+    },
+    [childId, dayStart, dayEnd],
+  );
 
   useEffect(() => {
     const ch = supabase!
       .channel(`nextfeed-${childId}`)
       .on('postgres_changes',
         { event: '*', schema: 'public', table: 'feeds', filter: `child_id=eq.${childId}` },
-        () => void load())
+        () => reload())
       .subscribe();
     return () => void supabase!.removeChannel(ch);
-  }, [childId, load]);
+  }, [childId, reload]);
 
   // tick the countdown forward without re-querying the database
   useEffect(() => {
@@ -314,7 +338,20 @@ function NextFeed({ childId, settings }: ItemProps) {
     return () => clearInterval(id);
   }, []);
 
-  if (lastFeedTs === undefined) return null; // still loading
+  if (loading) return null; // still loading, no cache yet either
+
+  // Merge in feeds logged on this phone but not yet synced — "next feed"
+  // and today's count must reflect them immediately, not just after sync.
+  const pending = pendingRows('feeds', childId) as { ts: string }[];
+  const lastFeedTs = pending.reduce(
+    (latest, p) => (!latest || p.ts > latest ? p.ts : latest),
+    data?.lastFeedTs ?? null,
+  );
+  const now0 = new Date();
+  const dayStartMs = new Date(now0).setHours(dayStart, 0, 0, 0);
+  const dayEndMs = new Date(now0).setHours(dayEnd, 0, 0, 0);
+  const todayCount = (data?.todayCount ?? 0) +
+    pending.filter((p) => +new Date(p.ts) >= dayStartMs && +new Date(p.ts) <= dayEndMs).length;
 
   const now = new Date();
   const daytime = isDaytime(now);
@@ -378,6 +415,13 @@ function VitaminD({ childId }: ItemProps) {
   const [given, setGiven] = useState<boolean | null>(null); // null = loading
 
   const load = useCallback(async () => {
+    // A still-pending flip (made on this phone, not yet synced) always
+    // wins over whatever the server last had — otherwise a slow/offline
+    // fetch racing the 60s poll could silently revert the checkbox.
+    const pending = pendingFor('vitamin_d_doses', childId)
+      .find((e) => e.row.dose_date === todayKey());
+    if (pending) return setGiven(pending.row.given as boolean);
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     const { data } = await supabase!.from('vitamin_d_doses').select('given')
       .eq('child_id', childId).eq('dose_date', todayKey()).maybeSingle();
     setGiven(data?.given ?? false);
@@ -400,11 +444,14 @@ function VitaminD({ childId }: ItemProps) {
     return () => clearInterval(id);
   }, [load]);
 
-  async function setDose(value: boolean) {
+  function setDose(value: boolean) {
     setGiven(value); // optimistic
-    const { error } = await supabase!.from('vitamin_d_doses')
-      .upsert({ child_id: childId, dose_date: todayKey(), given: value });
-    if (error) { setGiven(!value); alert(`Failed: ${error.message}`); }
+    enqueueUpsert(
+      'vitamin_d_doses', childId,
+      { child_id: childId, dose_date: todayKey(), given: value },
+      'child_id,dose_date',
+    );
+    void flush();
   }
 
   if (given === null) return null; // avoid a flash of the wrong state
@@ -434,25 +481,35 @@ function VitaminD({ childId }: ItemProps) {
  * time is less than the clinical minimum gap after the last dose. */
 function Paracetamol({ childId, insert }: ItemProps) {
   const [when, setWhen] = useState<string | null>(null);
-  const [lastDoseTs, setLastDoseTs] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    const { data } = await supabase!.from('paracetamol_doses').select('ts')
-      .eq('child_id', childId).order('ts', { ascending: false }).limit(1);
-    setLastDoseTs(data?.[0]?.ts ?? null);
-  }, [childId]);
-
-  useEffect(() => { void load(); }, [load]);
+  const { data, reload, offline } = useCachedQuery(
+    `paracetamol_last:${childId}`,
+    async () => {
+      const { data } = await supabase!.from('paracetamol_doses').select('ts')
+        .eq('child_id', childId).order('ts', { ascending: false }).limit(1);
+      return { lastDoseTs: data?.[0]?.ts ?? null };
+    },
+    [childId],
+  );
 
   useEffect(() => {
     const ch = supabase!
       .channel(`paracetamol-${childId}`)
       .on('postgres_changes',
         { event: '*', schema: 'public', table: 'paracetamol_doses', filter: `child_id=eq.${childId}` },
-        () => void load())
+        () => reload())
       .subscribe();
     return () => void supabase!.removeChannel(ch);
-  }, [childId, load]);
+  }, [childId, reload]);
+
+  // This phone's own not-yet-synced doses always count toward the gap
+  // check — but a dose another caregiver logged offline on THEIR phone
+  // can't be known about until sync, hence the warning below.
+  const pending = pendingRows('paracetamol_doses', childId) as { ts: string }[];
+  const lastDoseTs = pending.reduce(
+    (latest, p) => (!latest || p.ts > latest ? p.ts : latest),
+    data?.lastDoseTs ?? null,
+  );
 
   const chosenMs = +new Date(tsFrom(when));
   const gapMs = lastDoseTs ? chosenMs - +new Date(lastDoseTs) : Infinity;
@@ -465,6 +522,12 @@ function Paracetamol({ childId, insert }: ItemProps) {
 
   return (
     <Card title="🌡️ Paracetamol" color="#8E7CC3">
+      {offline && (
+        <p className="mb-2 text-xs font-semibold text-amber-600">
+          ⚠ Offline — doses logged on another phone since you last synced
+          aren't visible here. Double-check with your co-parent before giving more.
+        </p>
+      )}
       <WhenPicker value={when} onChange={setWhen} />
       {tooSoon && (
         <p className="mb-2 text-xs font-semibold text-red-500">
@@ -483,44 +546,52 @@ function Paracetamol({ childId, insert }: ItemProps) {
  * a rolling 24h dose count (not a calendar-day one, so e.g. 23:00 and 01:00
  * doses both count toward the same limit) against the configured daily max. */
 function NextParacetamol({ childId, settings }: ItemProps) {
-  const [lastDoseTs, setLastDoseTs] = useState<string | null>();
-  const [last24hCount, setLast24hCount] = useState(0);
   const [, setTick] = useState(0);
   const perDay = settings.paracetamol_doses_per_day;
   const intervalH = Math.max(24 / perDay, PARACETAMOL_MIN_GAP_H);
 
-  const load = useCallback(async () => {
-    const since = new Date(Date.now() - 24 * 3600_000);
-    const [last, recent] = await Promise.all([
-      supabase!.from('paracetamol_doses').select('ts').eq('child_id', childId)
-        .order('ts', { ascending: false }).limit(1),
-      supabase!.from('paracetamol_doses').select('id', { count: 'exact', head: true })
-        .eq('child_id', childId).gte('ts', since.toISOString()),
-    ]);
-    setLastDoseTs(last.data?.[0]?.ts ?? null);
-    setLast24hCount(recent.count ?? 0);
-  }, [childId]);
-
-  useEffect(() => { void load(); }, [load]);
+  const { data, reload, loading, offline } = useCachedQuery(
+    `next_paracetamol:${childId}`,
+    async () => {
+      const since = new Date(Date.now() - 24 * 3600_000);
+      const [last, recent] = await Promise.all([
+        supabase!.from('paracetamol_doses').select('ts').eq('child_id', childId)
+          .order('ts', { ascending: false }).limit(1),
+        supabase!.from('paracetamol_doses').select('id', { count: 'exact', head: true })
+          .eq('child_id', childId).gte('ts', since.toISOString()),
+      ]);
+      return { lastDoseTs: last.data?.[0]?.ts ?? null, last24hCount: recent.count ?? 0 };
+    },
+    [childId],
+  );
 
   useEffect(() => {
     const ch = supabase!
       .channel(`nextparacetamol-${childId}`)
       .on('postgres_changes',
         { event: '*', schema: 'public', table: 'paracetamol_doses', filter: `child_id=eq.${childId}` },
-        () => void load())
+        () => reload())
       .subscribe();
     return () => void supabase!.removeChannel(ch);
-  }, [childId, load]);
+  }, [childId, reload]);
 
   // tick the countdown forward (and age the rolling 24h window) without
   // re-querying the database
   useEffect(() => {
-    const id = setInterval(() => { setTick((t) => t + 1); void load(); }, 30000);
+    const id = setInterval(() => { setTick((t) => t + 1); reload(); }, 30000);
     return () => clearInterval(id);
-  }, [load]);
+  }, [reload]);
 
-  if (lastDoseTs === undefined) return null; // still loading
+  if (loading) return null; // still loading, no cache yet either
+
+  const since24 = Date.now() - 24 * 3600_000;
+  const pending = pendingRows('paracetamol_doses', childId) as { ts: string }[];
+  const lastDoseTs = pending.reduce(
+    (latest, p) => (!latest || p.ts > latest ? p.ts : latest),
+    data?.lastDoseTs ?? null,
+  );
+  const last24hCount = (data?.last24hCount ?? 0) +
+    pending.filter((p) => +new Date(p.ts) >= since24).length;
 
   let status: React.ReactNode;
   if (!lastDoseTs) {
@@ -541,6 +612,12 @@ function NextParacetamol({ childId, settings }: ItemProps) {
 
   return (
     <Card title="⏳ Next paracetamol" color="#8E7CC3">
+      {offline && (
+        <p className="mb-2 text-xs font-semibold text-amber-600">
+          ⚠ Offline — this doesn't count doses logged on other phones since
+          you last synced, so treat the time below as not certain.
+        </p>
+      )}
       {status}
       <p className="mt-1 text-xs text-slate-400">
         {last24hCount} of {perDay} doses given in the last 24 hours
@@ -915,32 +992,38 @@ interface Remark {
  * Both parents can add short remarks to a given date; shown chronologically
  * with who wrote what. */
 function DailyRemarks({ childId, insert }: ItemProps) {
-  const [remarks, setRemarks] = useState<Remark[] | null>(null);
   const [text, setText] = useState('');
   const [date, setDate] = useState(() => todayLocal());
 
-  const load = useCallback(async () => {
-    const { data, error } = await supabase!.rpc('list_remarks', { child: childId });
-    setRemarks(error ? [] : (data as Remark[]));
-  }, [childId]);
-
-  useEffect(() => { void load(); }, [load]);
+  const { data, reload } = useCachedQuery<Remark[]>(
+    `remarks:${childId}`,
+    async () => {
+      const { data, error } = await supabase!.rpc('list_remarks', { child: childId });
+      if (error) throw error;
+      return (data ?? []) as Remark[];
+    },
+    [childId],
+  );
 
   useEffect(() => {
     const ch = supabase!
       .channel(`remarks-${childId}`)
       .on('postgres_changes',
         { event: '*', schema: 'public', table: 'daily_remarks', filter: `child_id=eq.${childId}` },
-        () => void load())
+        () => reload())
       .subscribe();
     return () => void supabase!.removeChannel(ch);
-  }, [childId, load]);
+  }, [childId, reload]);
 
   function save() {
     if (!text.trim()) return;
     insert('daily_remarks', { remark_date: date, text: text.trim() }, 'remark added');
     setText('');
   }
+
+  const pending = (pendingRows('daily_remarks', childId) as { id: string; remark_date: string; text: string }[])
+    .map((p): Remark => ({ id: p.id, remark_date: p.remark_date, text: p.text, created_at: '', email: '⏳ on this phone' }));
+  const remarks = data === null ? null : [...pending, ...data];
 
   return (
     <Card title="📝 Daily remarks" color="#7A6FB3">
@@ -976,16 +1059,15 @@ function DailyRemarks({ childId, insert }: ItemProps) {
 
 /** List of everyone with logging access to this baby (co-parents / caregivers). */
 function Caregivers({ childId }: { childId: string }) {
-  const [emails, setEmails] = useState<string[] | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    supabase!.rpc('list_caregivers', { child: childId }).then(({ data, error }) => {
-      if (cancelled) return;
-      setEmails(error ? [] : ((data ?? []) as { email: string }[]).map((r) => r.email));
-    });
-    return () => { cancelled = true; };
-  }, [childId]);
+  const { data: emails } = useCachedQuery<string[]>(
+    `caregivers:${childId}`,
+    async () => {
+      const { data, error } = await supabase!.rpc('list_caregivers', { child: childId });
+      if (error) throw error;
+      return ((data ?? []) as { email: string }[]).map((r) => r.email);
+    },
+    [childId],
+  );
 
   return (
     <Card title="👪 Caregivers" color="#7A6FB3">
@@ -1047,32 +1129,33 @@ function DiaperForm({ insert }: ItemProps) {
   );
 }
 
-interface LastSleepRow { start_ts: string; end_ts: string | null }
+interface LastSleepRow { id: string; start_ts: string; end_ts: string | null }
 
 /** Info-only card: the most recently logged sleep, live-updating — same
  * pattern as Next Feed. Handles a still-open (ongoing) sleep separately
  * from a completed one. */
 function LastSleep({ childId }: ItemProps) {
-  const [sleep, setSleep] = useState<LastSleepRow | null>();
   const [, setTick] = useState(0);
 
-  const load = useCallback(async () => {
-    const { data } = await supabase!.from('sleeps').select('start_ts, end_ts')
-      .eq('child_id', childId).order('start_ts', { ascending: false }).limit(1);
-    setSleep((data?.[0] as LastSleepRow) ?? null);
-  }, [childId]);
-
-  useEffect(() => { void load(); }, [load]);
+  const { data, reload, loading } = useCachedQuery<LastSleepRow | null>(
+    `last_sleep:${childId}`,
+    async () => {
+      const { data } = await supabase!.from('sleeps').select('id, start_ts, end_ts')
+        .eq('child_id', childId).order('start_ts', { ascending: false }).limit(1);
+      return (data?.[0] as LastSleepRow) ?? null;
+    },
+    [childId],
+  );
 
   useEffect(() => {
     const ch = supabase!
       .channel(`lastsleep-${childId}`)
       .on('postgres_changes',
         { event: '*', schema: 'public', table: 'sleeps', filter: `child_id=eq.${childId}` },
-        () => void load())
+        () => reload())
       .subscribe();
     return () => void supabase!.removeChannel(ch);
-  }, [childId, load]);
+  }, [childId, reload]);
 
   // keeps an ongoing sleep's "so far" duration ticking forward
   useEffect(() => {
@@ -1080,7 +1163,20 @@ function LastSleep({ childId }: ItemProps) {
     return () => clearInterval(id);
   }, []);
 
-  if (sleep === undefined) return null; // still loading
+  if (loading) return null; // still loading, no cache yet either
+
+  // This phone's own not-yet-synced work wins over the server/cache row:
+  // either a pending edit to that same row (e.g. ending a sleep offline),
+  // or an entirely new sleep logged offline (started, maybe also ended,
+  // entirely on this phone) if it's the more recent of the two.
+  let sleep: LastSleepRow | null = data;
+  if (sleep) {
+    const patch = pendingFor('sleeps', childId).find((e) => e.kind === 'update' && e.row.id === sleep!.id);
+    if (patch) sleep = { ...sleep, ...patch.row } as LastSleepRow;
+  }
+  const pendingNew = (pendingRows('sleeps', childId) as unknown as LastSleepRow[])
+    .sort((a, b) => b.start_ts.localeCompare(a.start_ts))[0];
+  if (pendingNew && (!sleep || pendingNew.start_ts >= sleep.start_ts)) sleep = pendingNew;
 
   const fmtTime = (ts: string) =>
     new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });

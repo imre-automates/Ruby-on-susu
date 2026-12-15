@@ -1,15 +1,25 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import {
   Bar, ComposedChart, Legend, Line, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts';
+import { useCachedQuery } from '../lib/cache';
 import { fmtMinutes } from '../lib/format';
 import { supabase } from '../lib/supabase';
+import { pendingRows } from '../lib/outbox';
 import { dailyRollup, localDateKey, type DayRow } from '../lib/rollup';
 import { useBabySettings } from '../lib/settings';
 import type { Child, Diaper, Feed, Growth, Pump, Sleep } from '../lib/types';
 import {
   COLORS, DIRECT_FEED_MEAN_KENT, DIRECT_ML_PER_FEED, directMlPerFeed, targetMlPerKg,
 } from '../lib/types';
+
+interface RawRows {
+  feedRows: Feed[];
+  pumpRows: Pump[];
+  diaperRows: Diaper[];
+  sleepRows: Sleep[];
+  growthRows: Growth[];
+}
 
 interface Data {
   rows: DayRow[];
@@ -27,78 +37,97 @@ function overlapMinutes(start: string, end: string | null, winStart: number, win
   return Math.max(0, e - s) / 60000;
 }
 
+/** Raw rows (cache-first) merged with whatever's still sitting in the
+ * outbox for this baby, THEN rolled up — so a bottle logged on this phone
+ * five seconds ago, offline, already moves today's KPIs and charts. */
+function computeData(raw: RawRows, child: Child): Data {
+  const feedRows = [...raw.feedRows, ...(pendingRows('feeds', child.id) as unknown as Feed[])];
+  const pumpRows = [...raw.pumpRows, ...(pendingRows('pumps', child.id) as unknown as Pump[])];
+  const diaperRows = [...raw.diaperRows, ...(pendingRows('diapers', child.id) as unknown as Diaper[])];
+  const sleepRows = [...raw.sleepRows, ...(pendingRows('sleeps', child.id) as unknown as Sleep[])];
+  const growthRows = [...raw.growthRows, ...(pendingRows('growth', child.id) as unknown as Growth[])];
+  const now = Date.now();
+  const since24 = now - 24 * 3600 * 1000;
+
+  // Formula share of estimated intake over the rolling past 24 hours.
+  const f24 = feedRows.filter((f) => +new Date(f.ts) >= since24);
+  const ml = (pred: (f: Feed) => boolean) =>
+    f24.filter(pred).reduce((a, f) => a + (f.volume_ml ?? 0), 0);
+  const formula24 = ml((f) => f.delivery === 'bottle' && f.substance === 'formula');
+  const ebm24 = ml((f) => f.delivery === 'bottle' && f.substance === 'breast_milk');
+  const ageNow = (Date.now() - +new Date(child.dob)) / 86400000;
+  const directEst24 =
+    f24.filter((f) => f.delivery === 'breast').length * directMlPerFeed(ageNow);
+  const total24 = formula24 + ebm24 + directEst24;
+
+  return {
+    hasWeighIn: growthRows.length > 0,
+    formulaPct24: total24 ? Math.round((formula24 / total24) * 100) : null,
+    pumped24: pumpRows
+      .filter((p) => +new Date(p.ts) >= since24)
+      .reduce((a, p) => a + p.total_ml, 0),
+    sleepMin24: sleepRows
+      .reduce((a, s) => a + overlapMinutes(s.start_ts, s.end_ts, since24, now), 0),
+    rows: dailyRollup({
+      feeds: feedRows,
+      pumps: pumpRows,
+      diapers: diaperRows,
+      sleeps: sleepRows,
+      growth: growthRows,
+      birthWeightG: child.birth_weight_g,
+      dob: child.dob,
+      fromDate: child.dob,
+      toDate: localDateKey(new Date().toISOString()),
+    }),
+  };
+}
+
 export default function Dashboard({ child }: { child: Child }) {
-  const [data, setData] = useState<Data | null>(null);
   const { settings } = useBabySettings(child.id);
   const vis = settings.dashboard_visible;
 
-  const load = useCallback(async () => {
-    const [feeds, pumps, diapers, sleeps, growth] = await Promise.all([
-      supabase!.from('feeds').select('*').eq('child_id', child.id),
-      supabase!.from('pumps').select('*').eq('child_id', child.id),
-      supabase!.from('diapers').select('*').eq('child_id', child.id),
-      supabase!.from('sleeps').select('*').eq('child_id', child.id),
-      supabase!.from('growth').select('*').eq('child_id', child.id),
-    ]);
-    const diaperRows = (diapers.data ?? []) as Diaper[];
-    const feedRows = (feeds.data ?? []) as Feed[];
-    const pumpRows = (pumps.data ?? []) as Pump[];
-    const sleepRows = (sleeps.data ?? []) as Sleep[];
-    const now = Date.now();
-    const since24 = now - 24 * 3600 * 1000;
-
-    // Formula share of estimated intake over the rolling past 24 hours.
-    const f24 = feedRows.filter((f) => +new Date(f.ts) >= since24);
-    const ml = (pred: (f: Feed) => boolean) =>
-      f24.filter(pred).reduce((a, f) => a + (f.volume_ml ?? 0), 0);
-    const formula24 = ml((f) => f.delivery === 'bottle' && f.substance === 'formula');
-    const ebm24 = ml((f) => f.delivery === 'bottle' && f.substance === 'breast_milk');
-    const ageNow = (Date.now() - +new Date(child.dob)) / 86400000;
-    const directEst24 =
-      f24.filter((f) => f.delivery === 'breast').length * directMlPerFeed(ageNow);
-    const total24 = formula24 + ebm24 + directEst24;
-
-    setData({
-      hasWeighIn: (growth.data ?? []).length > 0,
-      formulaPct24: total24 ? Math.round((formula24 / total24) * 100) : null,
-      pumped24: pumpRows
-        .filter((p) => +new Date(p.ts) >= since24)
-        .reduce((a, p) => a + p.total_ml, 0),
-      sleepMin24: sleepRows
-        .reduce((a, s) => a + overlapMinutes(s.start_ts, s.end_ts, since24, now), 0),
-      rows: dailyRollup({
-        feeds: feedRows,
-        pumps: pumpRows,
-        diapers: diaperRows,
-        sleeps: sleepRows,
-        growth: (growth.data ?? []) as Growth[],
-        birthWeightG: child.birth_weight_g,
-        dob: child.dob,
-        fromDate: child.dob,
-        toDate: localDateKey(new Date().toISOString()),
-      }),
-    });
-  }, [child]);
+  const { data: raw, reload, loading } = useCachedQuery<RawRows>(
+    `dashboard:${child.id}`,
+    async () => {
+      const [feeds, pumps, diapers, sleeps, growth] = await Promise.all([
+        supabase!.from('feeds').select('*').eq('child_id', child.id),
+        supabase!.from('pumps').select('*').eq('child_id', child.id),
+        supabase!.from('diapers').select('*').eq('child_id', child.id),
+        supabase!.from('sleeps').select('*').eq('child_id', child.id),
+        supabase!.from('growth').select('*').eq('child_id', child.id),
+      ]);
+      return {
+        feedRows: (feeds.data ?? []) as Feed[],
+        pumpRows: (pumps.data ?? []) as Pump[],
+        diaperRows: (diapers.data ?? []) as Diaper[],
+        sleepRows: (sleeps.data ?? []) as Sleep[],
+        growthRows: (growth.data ?? []) as Growth[],
+      };
+    },
+    [child.id],
+  );
 
   useEffect(() => {
-    void load();
     // realtime + refetch when the tab regains focus: keep KPIs (and their
     // rolling/day windows) current while the app stays open on a phone
     const ch = supabase!
       .channel('dashboard')
-      .on('postgres_changes', { event: '*', schema: 'public' }, () => void load())
+      .on('postgres_changes', { event: '*', schema: 'public' }, () => reload())
       .subscribe();
     const onVis = () => {
-      if (document.visibilityState === 'visible') void load();
+      if (document.visibilityState === 'visible') reload();
     };
     document.addEventListener('visibilitychange', onVis);
     return () => {
       void supabase!.removeChannel(ch);
       document.removeEventListener('visibilitychange', onVis);
     };
-  }, [load]);
+  }, [reload]);
 
-  if (!data) return <p className="pt-8 text-center text-slate-400">Crunching…</p>;
+  if (loading) return <p className="pt-8 text-center text-slate-400">Crunching…</p>;
+  const data = computeData(raw ?? {
+    feedRows: [], pumpRows: [], diaperRows: [], sleepRows: [], growthRows: [],
+  }, child);
   const { rows, hasWeighIn, formulaPct24, pumped24, sleepMin24 } = data;
   const today = rows[rows.length - 1];
   // Intake & diapers are calendar-day figures against daily targets, so their

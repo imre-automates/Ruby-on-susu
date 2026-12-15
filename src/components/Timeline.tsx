@@ -1,6 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
+import { useCachedQuery } from '../lib/cache';
 import { fmtMinutes } from '../lib/format';
 import { supabase } from '../lib/supabase';
+import {
+  enqueueDelete, enqueueUpdate, flush, pendingFor, pendingRows, useOutbox,
+} from '../lib/outbox';
 import { useBabySettings, type LogItemKey } from '../lib/settings';
 import type {
   BreastSide, Diaper, Feed, FeedSubstance, ParacetamolDose, Pump, Sleep,
@@ -16,6 +20,73 @@ interface Item {
   emoji: string;
   raw: Feed | Pump | Diaper | Sleep | ParacetamolDose;
   openSleep?: boolean;
+  /** Logged (or edited) on this phone and not yet confirmed by the server. */
+  pending?: boolean;
+}
+
+interface RawRows {
+  feeds: Feed[]; pumps: Pump[]; diapers: Diaper[]; sleeps: Sleep[]; paracetamol: ParacetamolDose[];
+}
+
+function toItem(table: ActivityTable, row: Feed | Pump | Diaper | Sleep | ParacetamolDose): Item {
+  switch (table) {
+    case 'feeds': {
+      const f = row as Feed;
+      return {
+        id: f.id, table, ts: f.ts, raw: f,
+        emoji: f.delivery === 'breast' ? '🤱' : '🍼',
+        label: f.delivery === 'breast'
+          ? `Direct ${f.duration_min ?? '?'} min${f.side ? ` (${f.side})` : ''}`
+          : `${f.substance === 'formula' ? 'Formula' : 'EBM'} ${f.volume_ml ?? '?'} mL`,
+      };
+    }
+    case 'pumps': {
+      const p = row as Pump;
+      return {
+        id: p.id, table, ts: p.ts, raw: p, emoji: '🥛',
+        label: `Pumped ${p.total_ml} mL${p.left_ml || p.right_ml
+          ? ` (L${p.left_ml ?? 0}/R${p.right_ml ?? 0})` : ''}`,
+      };
+    }
+    case 'diapers': {
+      const d = row as Diaper;
+      return {
+        id: d.id, table, ts: d.ts, raw: d, emoji: d.dirty ? '💩' : '💧',
+        label: `Diaper: ${[d.wet && 'wet', d.dirty && 'dirty'].filter(Boolean).join(' + ') || '—'}` +
+          (d.stool_colour ? ` (${d.stool_colour})` : ''),
+      };
+    }
+    case 'sleeps': {
+      const s = row as Sleep;
+      return {
+        id: s.id, table, ts: s.start_ts, raw: s, emoji: '😴', openSleep: !s.end_ts,
+        label: s.end_ts
+          ? `Slept ${fmtMinutes((+new Date(s.end_ts) - +new Date(s.start_ts)) / 60000)}`
+          : 'Sleeping… (tap ⏹ to end)',
+      };
+    }
+    default: {
+      const d = row as ParacetamolDose;
+      return { id: d.id, table, ts: d.ts, raw: d, emoji: '🌡️', label: 'Paracetamol given' };
+    }
+  }
+}
+
+/** Raw server/cache rows for one table, patched with any pending edit and
+ * with pending deletes dropped, plus this table's still-unsynced new rows
+ * appended — each one flagged `pending` for the UI. */
+function mergeTable<T extends { id: string }>(table: ActivityTable, childId: string, rows: T[]): Item[] {
+  const entries = pendingFor(table, childId);
+  const deleted = new Set(entries.filter((e) => e.kind === 'delete').map((e) => e.entryId));
+  const patches = new Map(entries.filter((e) => e.kind === 'update').map((e) => [e.entryId, e.row]));
+  const synced = rows
+    .filter((r) => !deleted.has(`${table}:${r.id}`))
+    .map((r) => {
+      const patch = patches.get(`${table}:${r.id}`);
+      return toItem(table, (patch ? { ...r, ...patch } : r) as unknown as Feed | Pump | Diaper | Sleep | ParacetamolDose);
+    });
+  const pendingNew = pendingRows(table, childId).map((r) => ({ ...toItem(table, r as never), pending: true }));
+  return [...synced, ...pendingNew];
 }
 
 // Multi-select filter chips; an empty selection means "show everything". Each
@@ -50,8 +121,12 @@ const nowLocal = () => toLocal(new Date().toISOString());
 const INPUT = 'rounded-lg border border-slate-200 bg-white p-1.5';
 
 export default function Timeline({ childId }: { childId: string }) {
+  // Subscribes this component to the outbox store — without it, a write
+  // queued or resolved elsewhere (End sleep, a background flush) would
+  // never trigger a re-render here, and mergeTable's pendingFor/pendingRows
+  // reads below would go stale until something else happened to re-render.
+  useOutbox();
   const { settings } = useBabySettings(childId);
-  const [items, setItems] = useState<Item[] | null>(null);
   const [active, setActive] = useState<ActivityTable[]>([]);
   const [rangeDays, setRangeDays] = useState<number | null>(7);
   const [editing, setEditing] = useState<string | null>(null); // `${table}-${id}`
@@ -62,74 +137,66 @@ export default function Timeline({ childId }: { childId: string }) {
   const toggle = (t: ActivityTable) =>
     setActive((prev) => prev.includes(t) ? prev.filter((x) => x !== t) : [...prev, t]);
 
-  const load = useCallback(async () => {
-    const since = rangeDays === null
-      ? null
-      : new Date(Date.now() - rangeDays * 86400000).toISOString();
-    const q = (table: ActivityTable, tsCol: 'ts' | 'start_ts') => {
-      let query = supabase!.from(table).select('*').eq('child_id', childId);
-      if (since) query = query.gte(tsCol, since);
-      return query.order(tsCol, { ascending: false });
-    };
-    const [feeds, pumps, diapers, sleeps, paracetamol] = await Promise.all([
-      q('feeds', 'ts'), q('pumps', 'ts'), q('diapers', 'ts'), q('sleeps', 'start_ts'),
-      q('paracetamol_doses', 'ts'),
-    ]);
-    const all: Item[] = [
-      ...((feeds.data ?? []) as Feed[]).map((f): Item => ({
-        id: f.id, table: 'feeds', ts: f.ts, raw: f,
-        emoji: f.delivery === 'breast' ? '🤱' : '🍼',
-        label: f.delivery === 'breast'
-          ? `Direct ${f.duration_min ?? '?'} min${f.side ? ` (${f.side})` : ''}`
-          : `${f.substance === 'formula' ? 'Formula' : 'EBM'} ${f.volume_ml ?? '?'} mL`,
-      })),
-      ...((pumps.data ?? []) as Pump[]).map((p): Item => ({
-        id: p.id, table: 'pumps', ts: p.ts, raw: p, emoji: '🥛',
-        label: `Pumped ${p.total_ml} mL${p.left_ml || p.right_ml
-          ? ` (L${p.left_ml ?? 0}/R${p.right_ml ?? 0})` : ''}`,
-      })),
-      ...((diapers.data ?? []) as Diaper[]).map((d): Item => ({
-        id: d.id, table: 'diapers', ts: d.ts, raw: d, emoji: d.dirty ? '💩' : '💧',
-        label: `Diaper: ${[d.wet && 'wet', d.dirty && 'dirty'].filter(Boolean).join(' + ') || '—'}` +
-          (d.stool_colour ? ` (${d.stool_colour})` : ''),
-      })),
-      ...((sleeps.data ?? []) as Sleep[]).map((s): Item => ({
-        id: s.id, table: 'sleeps', ts: s.start_ts, raw: s, emoji: '😴', openSleep: !s.end_ts,
-        label: s.end_ts
-          ? `Slept ${fmtMinutes((+new Date(s.end_ts) - +new Date(s.start_ts)) / 60000)}`
-          : 'Sleeping… (tap ⏹ to end)',
-      })),
-      ...((paracetamol.data ?? []) as ParacetamolDose[]).map((d): Item => ({
-        id: d.id, table: 'paracetamol_doses', ts: d.ts, raw: d, emoji: '🌡️',
-        label: 'Paracetamol given',
-      })),
-    ].sort((a, b) => b.ts.localeCompare(a.ts));
-    setItems(all);
-  }, [childId, rangeDays]);
+  const { data: raw, reload, loading } = useCachedQuery<RawRows>(
+    `timeline:${childId}:${rangeDays}`,
+    async () => {
+      const since = rangeDays === null
+        ? null
+        : new Date(Date.now() - rangeDays * 86400000).toISOString();
+      const q = (table: ActivityTable, tsCol: 'ts' | 'start_ts') => {
+        let query = supabase!.from(table).select('*').eq('child_id', childId);
+        if (since) query = query.gte(tsCol, since);
+        return query.order(tsCol, { ascending: false });
+      };
+      const [feeds, pumps, diapers, sleeps, paracetamol] = await Promise.all([
+        q('feeds', 'ts'), q('pumps', 'ts'), q('diapers', 'ts'), q('sleeps', 'start_ts'),
+        q('paracetamol_doses', 'ts'),
+      ]);
+      return {
+        feeds: (feeds.data ?? []) as Feed[],
+        pumps: (pumps.data ?? []) as Pump[],
+        diapers: (diapers.data ?? []) as Diaper[],
+        sleeps: (sleeps.data ?? []) as Sleep[],
+        paracetamol: (paracetamol.data ?? []) as ParacetamolDose[],
+      };
+    },
+    [childId, rangeDays],
+  );
 
   useEffect(() => {
-    void load();
     // realtime: any change from either parent's phone refreshes the list
     const ch = supabase!
       .channel('timeline')
-      .on('postgres_changes', { event: '*', schema: 'public' }, () => void load())
+      .on('postgres_changes', { event: '*', schema: 'public' }, () => reload())
       .subscribe();
     return () => void supabase!.removeChannel(ch);
-  }, [load]);
+  }, [reload]);
 
-  async function del(item: Item) {
+  function del(item: Item) {
     if (!confirm(`Delete "${item.label}"?`)) return;
-    await supabase!.from(item.table).delete().eq('id', item.id);
-    void load();
+    enqueueDelete(item.table, childId, item.id);
+    void flush();
   }
 
-  async function endSleep(item: Item) {
-    await supabase!.from('sleeps').update({ end_ts: new Date().toISOString() })
-      .eq('id', item.id);
-    void load();
+  function endSleep(item: Item) {
+    enqueueUpdate('sleeps', childId, item.id, { end_ts: new Date().toISOString() });
+    void flush();
   }
 
-  const shown = items && (active.length ? items.filter((it) => active.includes(it.table)) : items);
+  // Pending outbox rows must show up even on the very first-ever offline
+  // open of this tab (no cache yet) — so the merge always runs, on an empty
+  // raw set if nothing's cached yet, rather than waiting on `raw`.
+  const rawOrEmpty = raw ?? { feeds: [], pumps: [], diapers: [], sleeps: [], paracetamol: [] };
+  const items = [
+    ...mergeTable('feeds', childId, rawOrEmpty.feeds),
+    ...mergeTable('pumps', childId, rawOrEmpty.pumps),
+    ...mergeTable('diapers', childId, rawOrEmpty.diapers),
+    ...mergeTable('sleeps', childId, rawOrEmpty.sleeps),
+    ...mergeTable('paracetamol_doses', childId, rawOrEmpty.paracetamol),
+  ].sort((a, b) => b.ts.localeCompare(a.ts));
+  const stillLoading = loading && items.length === 0;
+
+  const shown = active.length ? items.filter((it) => active.includes(it.table)) : items;
 
   return (
     <div className="pt-2">
@@ -157,11 +224,11 @@ export default function Timeline({ childId }: { childId: string }) {
           </button>
         ))}
       </div>
-      {!shown ? (
+      {stillLoading ? (
         <p className="pt-8 text-center text-slate-400">Loading…</p>
       ) : !shown.length ? (
         <p className="pt-8 text-center text-slate-400">
-          {items!.length
+          {items.length
             ? 'No matching entries in this window.'
             : rangeDays === null
               ? 'Nothing logged yet.'
@@ -176,7 +243,14 @@ export default function Timeline({ childId }: { childId: string }) {
                 <div className="flex items-center gap-3">
                   <span className="text-xl">{it.emoji}</span>
                   <div className="flex-1">
-                    <div className="text-sm font-medium text-slate-700">{it.label}</div>
+                    <div className="text-sm font-medium text-slate-700">
+                      {it.label}
+                      {it.pending && (
+                        <span className="ml-1.5 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700">
+                          ⏳ on this phone only
+                        </span>
+                      )}
+                    </div>
                     <div className="text-xs text-slate-400">{fmt.format(new Date(it.ts))}</div>
                   </div>
                   {it.openSleep && (
@@ -190,8 +264,8 @@ export default function Timeline({ childId }: { childId: string }) {
                     className="px-1.5 text-slate-300 hover:text-red-400">✕</button>
                 </div>
                 {editing === key && (
-                  <EditForm item={it} onCancel={() => setEditing(null)}
-                    onSaved={() => { setEditing(null); void load(); }} />
+                  <EditForm item={it} childId={childId} onCancel={() => setEditing(null)}
+                    onSaved={() => { setEditing(null); reload(); }} />
                 )}
               </li>
             );
@@ -204,15 +278,15 @@ export default function Timeline({ childId }: { childId: string }) {
 
 // ---- in-place editing -------------------------------------------------------
 
-type Update = (patch: Record<string, unknown>) => Promise<void>;
+type Update = (patch: Record<string, unknown>) => void;
 
-function EditForm({ item, onSaved, onCancel }: {
-  item: Item; onSaved: () => void; onCancel: () => void;
+function EditForm({ item, childId, onSaved, onCancel }: {
+  item: Item; childId: string; onSaved: () => void; onCancel: () => void;
 }) {
-  const update: Update = async (patch) => {
-    const { error } = await supabase!.from(item.table).update(patch).eq('id', item.id);
-    if (error) alert(`Update failed: ${error.message}`);
-    else onSaved();
+  const update: Update = (patch) => {
+    enqueueUpdate(item.table, childId, item.id, patch);
+    void flush();
+    onSaved();
   };
   switch (item.table) {
     case 'feeds': return <FeedEdit f={item.raw as Feed} update={update} onCancel={onCancel} />;

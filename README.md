@@ -73,6 +73,46 @@ share, supply vs. demand, direct-vs-bottle balance) meaningful.
 > product's label or your pediatrician's guidance for actual dose amounts and
 > timing. Weight checks with your pediatrician remain the source of truth.
 
+## Offline
+
+The Log tab, Timeline and Dashboard all load from a local cache first and
+never block on the network — they render within ~1s even with no
+connection and a dead/expired login token. Logging anything (a feed, a
+diaper, ending a sleep, Vitamin D, a daily remark, an edit or delete on the
+Timeline) writes to an on-device outbox immediately and shows up everywhere
+right away, tagged **⏳ on this phone only** until it syncs. Nothing is
+ever lost and nothing is ever double-logged: every write gets a
+client-generated ID up front, so re-sending it after a dropped connection
+is always safe, and the same outbox drains in the order things were logged.
+
+Syncing is automatic — on app open, the moment the browser regains
+connectivity, when the tab becomes visible again, and on a 30-second poll
+while anything's pending (the poll exists specifically for iOS, which can't
+background-sync and won't reliably fire a connectivity event while the PWA
+isn't in the foreground) — plus a manual **Sync now** if you don't want to
+wait. Two caregivers can both log offline on separate phones for as long as
+they like; once either one reconnects, everything lands exactly once and
+both phones end up seeing both caregivers' entries.
+
+**What doesn't work offline:**
+- **Settings** changes (Settings tab, and the Reload/invite flow) need a
+  live connection — there's no outbox for those, since getting them wrong
+  while unsynced (e.g. two phones disagreeing about bottle presets) is a
+  worse failure mode than just asking you to reconnect first.
+- **Paracetamol**, while offline, shows an explicit warning that a dose
+  your co-parent logged on their phone since you last synced isn't visible
+  to you yet — the "next dose" countdown and gap check only know about
+  what's actually reached this device, so double-check with them before
+  giving another dose if there's any doubt.
+- A write the server genuinely refuses (not a dropped connection — an
+  actual validation error) is kept in the outbox with its reason shown and
+  a **Try again** / **Delete** choice, rather than being silently retried
+  forever or silently discarded.
+- Edits/deletes are last-write-wins and applied independently per
+  caregiver — if both of you edit the same already-synced entry while
+  both offline, whichever reaches the server second overwrites the first
+  with no merge or conflict warning.
+
 ## Security model
 
 - Every data table (feeds, pumps, diapers, sleeps, growth, settings, daily
