@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
+    "test": "playwright test",
     "import": "tsx scripts/import-csv.ts",
     "import:dry": "tsx scripts/import-csv.ts"
   },
@@ -21,11 +22,12 @@
     "recharts": "^3.0.0"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.1",
     "@tailwindcss/vite": "^4.1.8",
     "@types/node": "^24.0.0",
-    "@vercel/node": "^5.0.0",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
+    "@vercel/node": "^5.0.0",
     "@vitejs/plugin-react": "^4.5.0",
     "tailwindcss": "^4.1.8",
     "tsx": "^4.20.0",

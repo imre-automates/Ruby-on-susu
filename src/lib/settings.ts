@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect } from 'react';
+import { useCachedQuery } from './cache';
 import { supabase } from './supabase';
 import type { FeedSubstance } from './types';
 
@@ -142,39 +143,46 @@ function normalize(childId: string, row: DbRow | null): BabySettings {
   };
 }
 
-/** Per-baby settings: loads, subscribes to Realtime, and exposes a save(). */
+/** Per-baby settings: cache-first load (so the whole Log tab doesn't hang
+ * behind this while offline — it gates every QuickAdd card), subscribes to
+ * Realtime, and exposes a save(). Saving itself stays online-only: it's
+ * not part of the outbox, so it fails fast with an alert offline rather
+ * than silently queuing a settings change. */
 export function useBabySettings(childId: string) {
-  const [settings, setSettings] = useState<BabySettings | null>(null);
-
-  const load = useCallback(async () => {
-    const { data } = await supabase!
-      .from('baby_settings').select('*').eq('child_id', childId).maybeSingle();
-    setSettings(normalize(childId, data as DbRow | null));
-  }, [childId]);
-
-  useEffect(() => { void load(); }, [load]);
+  const { data, loading, reload, mutate } = useCachedQuery<BabySettings>(
+    `baby_settings:${childId}`,
+    async () => {
+      const { data } = await supabase!
+        .from('baby_settings').select('*').eq('child_id', childId).maybeSingle();
+      return normalize(childId, data as DbRow | null);
+    },
+    [childId],
+  );
 
   useEffect(() => {
     const ch = supabase!
       .channel(`baby_settings-${childId}`)
       .on('postgres_changes',
         { event: '*', schema: 'public', table: 'baby_settings', filter: `child_id=eq.${childId}` },
-        () => void load())
+        () => reload())
       .subscribe();
     return () => void supabase!.removeChannel(ch);
-  }, [childId, load]);
+  }, [childId, reload]);
 
   async function save(patch: Partial<Omit<BabySettings, 'child_id'>>) {
-    const base = settings ?? { child_id: childId, ...DEFAULTS };
+    const base = data ?? { child_id: childId, ...DEFAULTS };
     const next = { ...base, ...patch };
-    setSettings(next); // optimistic — Realtime will reconcile
+    mutate(next); // optimistic — Realtime will reconcile
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return alert("You're offline — settings need a connection to save.");
+    }
     const { error } = await supabase!.from('baby_settings').upsert({ ...next });
     if (error) alert(`Settings save failed: ${error.message}`);
   }
 
   return {
-    settings: settings ?? { child_id: childId, ...DEFAULTS },
-    loading: settings === null,
+    settings: data ?? { child_id: childId, ...DEFAULTS },
+    loading,
     save,
   };
 }
