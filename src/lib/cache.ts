@@ -51,10 +51,15 @@ export function useCachedQuery<T>(
   fetcher: () => Promise<T>,
   deps: readonly unknown[],
 ): CachedQueryResult<T> {
-  const [state, setState] = useState<{ data: T | null; cachedAt: number | null; offline: boolean }>(
+  // `hasValue` tracks whether we've ever actually gotten a value (cache hit
+  // or a completed fetch) separately from `data` itself — a fetcher whose
+  // legitimate "nothing yet" result *is* `null` (e.g. "no sleep logged yet")
+  // would otherwise look indistinguishable from "haven't loaded at all",
+  // leaving `loading` stuck true forever and the card never rendering.
+  const [state, setState] = useState<{ data: T | null; cachedAt: number | null; offline: boolean; hasValue: boolean }>(
     () => {
       const cached = key ? readCache<T>(key) : null;
-      return { data: cached?.data ?? null, cachedAt: cached?.cachedAt ?? null, offline: false };
+      return { data: cached?.data ?? null, cachedAt: cached?.cachedAt ?? null, offline: false, hasValue: cached !== null };
     },
   );
   const fetcherRef = useRef(fetcher);
@@ -76,7 +81,7 @@ export function useCachedQuery<T>(
         // gone offline (e.g. the 'offline' event fired mid-flight) — don't
         // let a stale success flip the offline banner back off underneath it.
         if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-        setState({ data, cachedAt: Date.now(), offline: false });
+        setState({ data, cachedAt: Date.now(), offline: false, hasValue: true });
       })
       .catch(() => {
         setState((s) => ({ ...s, offline: true }));
@@ -85,7 +90,7 @@ export function useCachedQuery<T>(
 
   useEffect(() => {
     const cached = key ? readCache<T>(key) : null;
-    setState({ data: cached?.data ?? null, cachedAt: cached?.cachedAt ?? null, offline: false });
+    setState({ data: cached?.data ?? null, cachedAt: cached?.cachedAt ?? null, offline: false, hasValue: cached !== null });
     load();
     // deps is caller-supplied and its length is fixed per call site, same as
     // useCallback/useMemo's deps array.
@@ -113,12 +118,12 @@ export function useCachedQuery<T>(
   const mutate = useCallback((data: T) => {
     const k = keyRef.current;
     if (k) writeCache(k, data);
-    setState({ data, cachedAt: Date.now(), offline: false });
+    setState({ data, cachedAt: Date.now(), offline: false, hasValue: true });
   }, []);
 
   return {
     data: state.data,
-    loading: key !== null && state.data === null && !state.offline,
+    loading: key !== null && !state.hasValue && !state.offline,
     cachedAt: state.cachedAt,
     offline: state.offline,
     reload: load,

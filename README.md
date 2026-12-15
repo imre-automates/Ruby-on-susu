@@ -42,7 +42,9 @@ share, supply vs. demand, direct-vs-bottle balance) meaningful.
 - Quick-add for:
   - Bottle and direct breastfeed (with a per-side nursing timer)
   - Pump (L/R), diaper, sleep (including a backdated "asleep now" start with
-    no end time yet), and weigh-ins
+    no end time yet), and weigh-ins — the Log tab's "Last sleep" card can end
+    an ongoing sleep right there too, with the same now-or-backdated time
+    picker as everywhere else, no need to go find it on the Timeline
   - **Vitamin D** — a shared daily checkbox, resets at the device's local midnight
   - **Paracetamol** — logs a timestamped dose, warns if it's given sooner than
     a fixed 4h gap, and a companion "Next paracetamol" card computes the
@@ -84,6 +86,28 @@ right away, tagged **⏳ on this phone only** until it syncs. Nothing is
 ever lost and nothing is ever double-logged: every write gets a
 client-generated ID up front, so re-sending it after a dropped connection
 is always safe, and the same outbox drains in the order things were logged.
+
+<p>
+  <img src="docs/screenshots/offline-log.png" alt="Log tab while offline — pending entries banner" width="32%">
+  <img src="docs/screenshots/offline-timeline.png" alt="Timeline tab — entries tagged 'on this phone only'" width="32%">
+</p>
+
+**Where this actually matters:**
+- ✈️ **On a flight.** No wifi, phone in airplane mode for hours — keep
+  logging bottles, diapers and sleep exactly like always. Everything sits
+  in the outbox with the "📴 Offline" banner showing, and syncs itself the
+  moment you land and reconnect — you don't need to remember to do anything.
+- 🚇 **In a tunnel, parking garage, or dead zone.** A subway ride or a
+  basement with no signal is the most common case, and the app doesn't even
+  need you to notice: it logs normally, catches the dropped connection, and
+  flushes the queue the instant signal comes back, often before you've even
+  looked at the phone again.
+- ⛰️ **On a mountain trail, at a cabin, or anywhere without service for a
+  whole day.** Both caregivers can be logging independently with zero
+  connectivity between them for hours — one at home on wifi, one hiking
+  with no bars — and nothing needs to be reconciled by hand: whichever
+  phone reconnects first syncs its entries, the other does the same when
+  it gets signal, and both end up with the complete, combined log.
 
 Syncing is automatic — on app open, the moment the browser regains
 connectivity, when the tab becomes visible again, and on a 30-second poll

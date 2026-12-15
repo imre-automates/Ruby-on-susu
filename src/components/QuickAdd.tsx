@@ -3,7 +3,7 @@ import { useCachedQuery } from '../lib/cache';
 import { fmtDuration } from '../lib/format';
 import { supabase } from '../lib/supabase';
 import {
-  enqueueInsert, enqueueUpdate, enqueueUpsert, flush, pendingFor, pendingRows,
+  enqueueInsert, enqueueUpdate, enqueueUpsert, flush, pendingFor, pendingRows, useOutbox,
 } from '../lib/outbox';
 import {
   useBabySettings, PARACETAMOL_MIN_GAP_H, type BabySettings, type LogItemKey,
@@ -296,6 +296,7 @@ function LeftoverModal({ childId, onClose }: { childId: string; onClose: () => v
  * last one) plus which feed-of-the-day it'll be, counting within the
  * settings.day_start/end_hour window only. */
 function NextFeed({ childId, settings }: ItemProps) {
+  useOutbox(); // re-render the instant a feed is logged/synced on this phone
   const [, setTick] = useState(0);
   const { day_start_hour: dayStart, day_end_hour: dayEnd,
     feed_min_interval_h: minH, feed_max_interval_h: maxH } = settings;
@@ -480,6 +481,7 @@ function VitaminD({ childId }: ItemProps) {
  * nothing is logged until Save. Warns (but doesn't block) if the picked
  * time is less than the clinical minimum gap after the last dose. */
 function Paracetamol({ childId, insert }: ItemProps) {
+  useOutbox(); // keep the gap/too-soon check live as the outbox changes
   const [when, setWhen] = useState<string | null>(null);
 
   const { data, reload, offline } = useCachedQuery(
@@ -546,6 +548,7 @@ function Paracetamol({ childId, insert }: ItemProps) {
  * a rolling 24h dose count (not a calendar-day one, so e.g. 23:00 and 01:00
  * doses both count toward the same limit) against the configured daily max. */
 function NextParacetamol({ childId, settings }: ItemProps) {
+  useOutbox(); // keep the countdown live as the outbox changes
   const [, setTick] = useState(0);
   const perDay = settings.paracetamol_doses_per_day;
   const intervalH = Math.max(24 / perDay, PARACETAMOL_MIN_GAP_H);
@@ -992,6 +995,7 @@ interface Remark {
  * Both parents can add short remarks to a given date; shown chronologically
  * with who wrote what. */
 function DailyRemarks({ childId, insert }: ItemProps) {
+  useOutbox(); // show/drop a pending remark the instant it's queued/synced
   const [text, setText] = useState('');
   const [date, setDate] = useState(() => todayLocal());
 
@@ -1131,11 +1135,65 @@ function DiaperForm({ insert }: ItemProps) {
 
 interface LastSleepRow { id: string; start_ts: string; end_ts: string | null }
 
+/** Lets an ongoing sleep be ended right from the Log tab — no need to go
+ * to the Timeline just to tap "end sleep" — and, same as the Bottle card's
+ * "not finished" adjustment, also lets the end time be backdated instead
+ * of defaulting to right now (baby actually woke up a few minutes ago). */
+function EndSleepModal({ childId, sleep, onClose }: {
+  childId: string; sleep: LastSleepRow; onClose: () => void;
+}) {
+  const [when, setWhen] = useState<string | null>(null);
+  const [err, setErr] = useState('');
+
+  function submit() {
+    const endIso = tsFrom(when);
+    if (+new Date(endIso) <= +new Date(sleep.start_ts)) {
+      setErr('End time must be after the sleep started.');
+      return;
+    }
+    enqueueUpdate('sleeps', childId, sleep.id, { end_ts: endIso });
+    void flush();
+    onClose();
+  }
+
+  return (
+    <div className="fixed inset-0 z-20 flex items-end justify-center bg-black/30 p-4 sm:items-center"
+      onClick={onClose}>
+      <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-lg" onClick={(e) => e.stopPropagation()}>
+        <h3 className="mb-3 text-sm font-bold text-slate-700">End sleep</h3>
+        <p className="mb-3 text-xs text-slate-500">
+          Started at{' '}
+          {new Date(sleep.start_ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.
+          When did it end?
+        </p>
+        <WhenPicker value={when} onChange={setWhen} label="Ended:" />
+        {err && <p className="mb-2 text-xs font-semibold text-red-500">{err}</p>}
+        <div className="mt-2 flex gap-2">
+          <button onClick={onClose}
+            className="flex-1 rounded-xl border border-slate-200 py-2.5 text-sm font-semibold text-slate-500">
+            Cancel
+          </button>
+          <button onClick={submit}
+            className="flex-1 rounded-xl bg-direct py-2.5 text-sm font-semibold text-white">
+            End sleep
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** Info-only card: the most recently logged sleep, live-updating — same
  * pattern as Next Feed. Handles a still-open (ongoing) sleep separately
  * from a completed one. */
 function LastSleep({ childId }: ItemProps) {
+  // Without this, starting (or ending) a sleep from the SleepForm card
+  // above wouldn't show up here until some unrelated re-render happened —
+  // the 30s tick below, or a realtime event — since pendingFor/pendingRows
+  // are only read fresh each render, not subscribed to on their own.
+  useOutbox();
   const [, setTick] = useState(0);
+  const [endOpen, setEndOpen] = useState(false);
 
   const { data, reload, loading } = useCachedQuery<LastSleepRow | null>(
     `last_sleep:${childId}`,
@@ -1186,10 +1244,16 @@ function LastSleep({ childId }: ItemProps) {
     body = <p className="text-sm text-slate-500">No sleep logged yet.</p>;
   } else if (!sleep.end_ts) {
     body = (
-      <p className="text-sm text-slate-600">
-        Sleeping since <span className="font-bold">{fmtTime(sleep.start_ts)}</span>
-        {' '}({fmtDuration(Date.now() - +new Date(sleep.start_ts))} so far)
-      </p>
+      <>
+        <p className="text-sm text-slate-600">
+          Sleeping since <span className="font-bold">{fmtTime(sleep.start_ts)}</span>
+          {' '}({fmtDuration(Date.now() - +new Date(sleep.start_ts))} so far)
+        </p>
+        <button onClick={() => setEndOpen(true)}
+          className="mt-2 text-xs font-semibold text-slate-400 underline">
+          ⏹ End sleep…
+        </button>
+      </>
     );
   } else {
     body = (
@@ -1202,7 +1266,14 @@ function LastSleep({ childId }: ItemProps) {
     );
   }
 
-  return <Card title="🌙 Last sleep" color="#7A6FB3">{body}</Card>;
+  return (
+    <Card title="🌙 Last sleep" color="#7A6FB3">
+      {body}
+      {endOpen && sleep && !sleep.end_ts && (
+        <EndSleepModal childId={childId} sleep={sleep} onClose={() => setEndOpen(false)} />
+      )}
+    </Card>
+  );
 }
 
 function SleepForm({ insert }: ItemProps) {
