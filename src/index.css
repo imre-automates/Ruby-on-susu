@@ -11,3 +11,12 @@
 html {
   background: var(--color-blush);
 }
+
+/* iOS Safari auto-zooms the page on focus for any form field whose
+ * computed font-size is under 16px — several of our fields use Tailwind's
+ * smaller text sizes (text-sm/text-xs), which triggers it. Un-layered rules
+ * beat Tailwind's utility classes (they live in a lower-priority @layer), so
+ * this overrides them without touching every input's className. */
+input, textarea, select {
+  font-size: 16px;
+}
