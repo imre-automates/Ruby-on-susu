@@ -1244,16 +1244,16 @@ function LastSleep({ childId }: ItemProps) {
     body = <p className="text-sm text-slate-500">No sleep logged yet.</p>;
   } else if (!sleep.end_ts) {
     body = (
-      <>
+      <div className="flex items-center justify-between gap-3">
         <p className="text-sm text-slate-600">
           Sleeping since <span className="font-bold">{fmtTime(sleep.start_ts)}</span>
           {' '}({fmtDuration(Date.now() - +new Date(sleep.start_ts))} so far)
         </p>
         <button onClick={() => setEndOpen(true)}
-          className="mt-2 text-xs font-semibold text-slate-400 underline">
-          ⏹ End sleep…
+          className="shrink-0 rounded-xl bg-direct px-3 py-1.5 text-xs font-semibold text-white">
+          Stop
         </button>
-      </>
+      </div>
     );
   } else {
     body = (
