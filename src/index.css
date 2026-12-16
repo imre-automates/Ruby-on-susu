@@ -20,3 +20,13 @@ html {
 input, textarea, select {
   font-size: 16px;
 }
+
+/* The other half of the zoom problem: tapping chips/buttons in quick
+ * succession (exactly what fast logging does — tap a preset, tap "Now",
+ * tap Save) can land inside iOS Safari's default double-tap-to-zoom window
+ * and zoom the whole page, with no text field involved at all. This turns
+ * off that double-tap/tap-delay gesture everywhere while still leaving
+ * pinch-to-zoom (an accessibility feature) untouched. */
+html {
+  touch-action: manipulation;
+}
